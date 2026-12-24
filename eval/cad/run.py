@@ -143,9 +143,16 @@ def parse_args():
     parser.add_argument("--retrieved-playbook", type=str, default=None,
                         help="Playbook used by --playbook-mode retrieved")
     parser.add_argument("--grading-mode", type=str, default="constraints",
-                        choices=["constraints", "execution"],
-                        help="constraints=grade geometry (default); execution=only require a "
-                             "successful run (ablation A4)")
+                        choices=["constraints", "execution", "geometry_3d"],
+                        help="constraints=grade geometry constraints (default); execution=only require a "
+                             "successful run (ablation A4); geometry_3d=compare predicted STEP vs GT STEP "
+                             "using 3D IoU and normalized Chamfer Distance")
+    parser.add_argument("--blind-constraints", action="store_true",
+                        help="Hide derived/GT geometry constraints from model prompts (pure Text-to-CAD)")
+    parser.add_argument("--iou-threshold", type=float, default=0.50,
+                        help="Minimum 3D IoU threshold for --grading-mode geometry_3d")
+    parser.add_argument("--cd-norm-threshold", type=float, default=0.08,
+                        help="Maximum normalized Chamfer Distance threshold for --grading-mode geometry_3d")
     parser.add_argument("--ablate-applicability", action="store_true",
                         help="Ablation A2: do not store applicability metadata")
     parser.add_argument("--ablate-curation-passes", action="store_true",
@@ -193,6 +200,9 @@ def preprocess_data(
     feedback_mode="evidence",
     grading_mode="constraints",
     offset=0,
+    blind_constraints=False,
+    iou_threshold=0.50,
+    cd_norm_threshold=0.08,
 ):
     """Load CAD tasks and wrap them in a DataProcessor."""
     config_path = Path(data_config)
@@ -210,6 +220,9 @@ def preprocess_data(
         verify_roundtrip=verify_roundtrip,
         feedback_mode=feedback_mode,
         grading_mode=grading_mode,
+        blind_constraints=blind_constraints,
+        iou_threshold=iou_threshold,
+        cd_norm_threshold=cd_norm_threshold,
     )
 
     def _resolve(path_str):
@@ -305,6 +318,9 @@ def main():
         feedback_mode=args.feedback_mode,
         grading_mode=args.grading_mode,
         offset=args.offset,
+        blind_constraints=args.blind_constraints,
+        iou_threshold=args.iou_threshold,
+        cd_norm_threshold=args.cd_norm_threshold,
     )
 
     playbook_path = resolve_initial_playbook(
@@ -416,6 +432,9 @@ def main():
         "playbook_mode": args.playbook_mode,
         "feedback_mode": args.feedback_mode,
         "grading_mode": args.grading_mode,
+        "blind_constraints": args.blind_constraints,
+        "iou_threshold": args.iou_threshold,
+        "cd_norm_threshold": args.cd_norm_threshold,
         "reflection_enabled": not args.no_reflection,
         "ablate_applicability": args.ablate_applicability,
         "ablate_curation_passes": args.ablate_curation_passes,

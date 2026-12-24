@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ACE4CAD Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
   <script type="importmap">
     {"imports": {"three": "/static/vendor/three.module.js"}}
   </script>
@@ -31,6 +31,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <a class="ghost" href="/futurecad" title="浏览 FutureCAD 分片、3D 预览并多选导出实验样本">FutureCAD 筛样</a>
         <a class="ghost" href="/experiments" title="浏览实验适应/测试案例与 Ground Truth 对比">实验案例</a>
         <button class="ghost" id="historyBtn" title="查看以往的执行记录">历史记录</button>
         <span class="pill" id="playbookBadge" title="当前 Playbook 条目数">Playbook 加载中…</span>
@@ -50,7 +51,12 @@
           <div class="examples" id="examples"></div>
 
           <div class="options">
-            <label class="switch" title="每次生成后先反思再整理 Playbook">
+            <label class="switch" title="开启时向 Generator 注入 Playbook 经验；关闭时进入无 Playbook 基线消融模式，用于对比 Playbook 是否有提升">
+              <input type="checkbox" id="usePlaybook" checked />
+              <span class="slider"></span>
+              <span class="switch-label">启用 Playbook</span>
+            </label>
+            <label class="switch" id="adaptSwitch" title="每次生成后先反思再整理 Playbook（需先启用 Playbook）">
               <input type="checkbox" id="adapt" checked />
               <span class="slider"></span>
               <span class="switch-label">在线更新 Playbook</span>
@@ -176,6 +182,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=8"></script>
+  <script type="module" src="/static/app.js?v=9"></script>
 </body>
 </html>

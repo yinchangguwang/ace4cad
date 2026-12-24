@@ -37,6 +37,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app import experiments  # noqa: E402
+from app import futurecad_browser  # noqa: E402
 from app import pipeline  # noqa: E402
 
 # ACE prints emoji; on a GBK console that raises UnicodeEncodeError and would
@@ -100,7 +101,8 @@ async def api_generate(request: web.Request) -> web.Response:
     if len(instruction) > 4000:
         return web.json_response({"error": "instruction is too long (max 4000 chars)"}, status=400)
 
-    adapt = bool(payload.get("adapt", True))
+    use_playbook = bool(payload.get("use_playbook", True))
+    adapt = bool(payload.get("adapt", True)) and use_playbook
     profile = str(payload.get("profile") or "default")
     visual_review = bool(payload.get("visual_review", False))
     try:
@@ -129,6 +131,7 @@ async def api_generate(request: web.Request) -> web.Response:
                 pipeline.generate_and_adapt,
                 instruction,
                 adapt=adapt,
+                use_playbook=use_playbook,
                 profile=profile,
                 state_dir=state_dir,
                 progress=progress,
@@ -150,6 +153,7 @@ async def api_generate(request: web.Request) -> web.Response:
                         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                         "job_id": job["id"],
                         "instruction": instruction,
+                        "use_playbook": use_playbook,
                         "adapt": adapt,
                         "profile": profile,
                         "attempts": attempts,
@@ -186,6 +190,7 @@ async def api_history(request: web.Request) -> web.Response:
             "instruction": item.get("instruction"),
             "status": item.get("status"),
             "is_correct": item.get("is_correct"),
+            "use_playbook": item.get("use_playbook", True),
             "stl_url": item.get("stl_url"),
             "playbook": {"operations": (item.get("playbook") or {}).get("operations")},
         }
@@ -312,6 +317,164 @@ async def api_experiment_gt(request: web.Request) -> web.Response:
     return web.FileResponse(target)
 
 
+async def futurecad_page(request: web.Request) -> web.FileResponse:
+    return web.FileResponse(STATIC_DIR / "futurecad.html")
+
+
+async def api_futurecad_shards(request: web.Request) -> web.Response:
+    try:
+        shards = await asyncio.to_thread(futurecad_browser.list_shards)
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+    return web.json_response({"shards": shards})
+
+
+async def api_futurecad_items(request: web.Request) -> web.Response:
+    shard = request.query.get("shard") or ""
+    if not shard:
+        return web.json_response({"error": "shard is required"}, status=400)
+    q = request.query.get("q") or ""
+    compat = request.query.get("compat") or "standard"
+    op = request.query.get("op") or "all"
+    sort = request.query.get("sort") or "id"
+    try:
+        max_lines = int(request.query.get("max_lines", "0"))
+    except ValueError:
+        max_lines = 0
+    try:
+        page = int(request.query.get("page", "1"))
+    except ValueError:
+        page = 1
+    try:
+        page_size = int(request.query.get("page_size", "30"))
+    except ValueError:
+        page_size = 30
+    state_dir = Path(request.app["state_dir"])
+    try:
+        payload = await asyncio.to_thread(
+            futurecad_browser.query_shard,
+            shard,
+            q=q,
+            compat=compat,
+            op=op,
+            max_lines=max_lines,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+            state_dir=state_dir,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+    return web.json_response(payload)
+
+
+async def api_futurecad_model(request: web.Request) -> web.Response:
+    shard = request.query.get("shard") or ""
+    model_id = request.query.get("id") or ""
+    if not (shard and model_id):
+        return web.json_response({"error": "shard and id are required"}, status=400)
+    allow_raw = (request.query.get("allow_query_noop") or "true").strip().lower()
+    allow_query_noop = allow_raw not in ("0", "false", "no")
+    state_dir = Path(request.app["state_dir"])
+    try:
+        payload = await asyncio.to_thread(
+            futurecad_browser.render_model,
+            shard,
+            model_id,
+            state_dir,
+            allow_query_noop=allow_query_noop,
+        )
+    except KeyError as exc:
+        return web.json_response({"error": str(exc)}, status=404)
+    except (ValueError, FileNotFoundError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+    return web.json_response(payload)
+
+
+async def api_futurecad_file(request: web.Request) -> web.Response:
+    model_id = request.query.get("id") or ""
+    name = request.query.get("name") or ""
+    if not (model_id and name):
+        return web.json_response({"error": "id and name are required"}, status=400)
+    state_dir = Path(request.app["state_dir"])
+    try:
+        target = futurecad_browser.model_file_path(model_id, name, state_dir)
+    except ValueError:
+        return web.json_response({"error": "bad request"}, status=400)
+    if target is None or not target.exists():
+        return web.json_response({"error": f"{name} not found"}, status=404)
+    return web.FileResponse(target)
+
+
+async def api_futurecad_export(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        return web.json_response({"error": "invalid JSON body"}, status=400)
+
+    items = payload.get("items") or []
+    name = str(payload.get("name") or "").strip()
+    description_level = str(payload.get("description_level") or "detail").strip()
+    split_mode = str(payload.get("split_mode") or "eval_only").strip()
+    skip_query = bool(payload.get("skip_query", True))
+    id_prefix = str(payload.get("id_prefix") or "fc-").strip() or "fc-"
+    try:
+        area_rel_tolerance = float(payload.get("area_rel_tolerance", 0.01))
+    except (TypeError, ValueError):
+        area_rel_tolerance = 0.01
+
+    if not name:
+        return web.json_response({"error": "数据集名称不能为空"}, status=400)
+    if not items or not isinstance(items, list):
+        return web.json_response({"error": "请至少选择一个模型"}, status=400)
+
+    state_dir = Path(request.app["state_dir"])
+    job = JOBS.create()
+
+    def progress(stage: str, message: str) -> None:
+        job["stage"] = stage
+        job["message"] = message
+        if job["state"] == "queued":
+            job["state"] = "running"
+
+    async def runner() -> None:
+        job["state"] = "running"
+        job["stage"] = "export"
+        job["message"] = f"准备导出 {len(items)} 个样本…"
+        try:
+            result = await asyncio.to_thread(
+                futurecad_browser.export_dataset,
+                items,
+                name=name,
+                description_level=description_level,
+                split_mode=split_mode,
+                area_rel_tolerance=area_rel_tolerance,
+                skip_query=skip_query,
+                id_prefix=id_prefix,
+                state_dir=state_dir,
+                progress=progress,
+            )
+            job["result"] = result
+            job["state"] = "done"
+            job["stage"] = "done"
+            job["message"] = f"导出完成：保留 {result['kept']} 个，跳过 {result['rejected']} 个"
+        except Exception as exc:  # noqa: BLE001
+            job["state"] = "error"
+            job["error"] = f"{type(exc).__name__}: {exc}"
+
+    asyncio.create_task(runner())
+    return web.json_response({"job_id": job["id"]})
+
+
+async def api_futurecad_exports(request: web.Request) -> web.Response:
+    exports = await asyncio.to_thread(futurecad_browser.list_exports)
+    return web.json_response({"exports": exports})
+
+
 async def api_health(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "time": time.time()})
 
@@ -331,6 +494,13 @@ def create_app(state_dir: Path) -> web.Application:
             web.get("/api/experiments/case", api_experiment_case),
             web.get("/api/experiments/file", api_experiment_file),
             web.get("/api/experiments/gt", api_experiment_gt),
+            web.get("/futurecad", futurecad_page),
+            web.get("/api/futurecad/shards", api_futurecad_shards),
+            web.get("/api/futurecad/items", api_futurecad_items),
+            web.get("/api/futurecad/model", api_futurecad_model),
+            web.get("/api/futurecad/file", api_futurecad_file),
+            web.post("/api/futurecad/export", api_futurecad_export),
+            web.get("/api/futurecad/exports", api_futurecad_exports),
             web.post("/api/generate", api_generate),
             web.get("/api/jobs/{job_id}", api_job),
             web.get("/api/playbook", api_playbook),

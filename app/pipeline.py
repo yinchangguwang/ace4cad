@@ -317,6 +317,7 @@ def generate_and_adapt(
     instruction: str,
     *,
     adapt: bool = True,
+    use_playbook: bool = True,
     profile: str = "default",
     state_dir: Path = STATE_DIR,
     progress: Optional[ProgressFn] = None,
@@ -337,6 +338,8 @@ def generate_and_adapt(
     if not instruction:
         raise ValueError("instruction is empty")
     max_attempts = max(1, min(int(max_attempts or 1), 8))
+    use_playbook = bool(use_playbook)
+    effective_adapt = bool(adapt and use_playbook)
 
     def report(stage: str, message: str = "") -> None:
         if progress is not None:
@@ -379,6 +382,7 @@ def generate_and_adapt(
             "difficulty": "interactive",
             "license": "user-provided",
             "is_multi_solid": signals["is_multi_solid"],
+            "use_playbook": use_playbook,
         },
     )
 
@@ -420,7 +424,7 @@ def generate_and_adapt(
             temperature=temperature, extra_body=extra_body,
             filter_noise=True,
         )
-        if adapt
+        if effective_adapt
         else None
     )
     curator = (
@@ -431,7 +435,7 @@ def generate_and_adapt(
             prompt_template_no_gt=CAD_CURATOR_PROMPT_NO_GT,
             temperature=temperature, extra_body=extra_body,
         )
-        if adapt
+        if effective_adapt
         else None
     )
     critic = VisualCritic(config=resolve_vision_config(settings)) if visual_review else None
@@ -454,15 +458,30 @@ def generate_and_adapt(
         prefix = f"第 {attempt}/{max_attempts} 次尝试：" if max_attempts > 1 else ""
         attempt_started = time.time()
 
-        playbook_for_gen, retrieval_info = retriever.select(
-            playbook_text,
-            question=question,
-            context=context,
-            meta=store.load_meta(),
-        )
+        if use_playbook:
+            playbook_for_gen, retrieval_info = retriever.select(
+                playbook_text,
+                question=question,
+                context=context,
+                meta=store.load_meta(),
+            )
+            gen_msg = f"{prefix}Generator 正在编写 CadQuery 程序…"
+        else:
+            playbook_for_gen = "(empty)"
+            retrieval_info = {
+                "disabled": True,
+                "total_entries": len(parse_entries(playbook_text)),
+                "selected_count": 0,
+                "always_on_ids": [],
+                "retrieved_ids": [],
+                "dropped_noise_count": 0,
+                "approx_tokens_before": 0,
+                "approx_tokens_after": 0,
+            }
+            gen_msg = f"{prefix}Generator 正在编写 CadQuery 程序（无 Playbook 基线）…"
         last_retrieval = retrieval_info
 
-        report("generating", f"{prefix}Generator 正在编写 CadQuery 程序…")
+        report("generating", gen_msg)
         response, _bullet_ids, call_info = generator.generate(
             question=question,
             playbook=playbook_for_gen,
@@ -538,7 +557,7 @@ def generate_and_adapt(
         skipped_curation_reason: Optional[str] = None
 
         # ---- noise-safe reflection + curation after this attempt ----
-        if adapt:
+        if effective_adapt:
             if generator_empty or is_noise:
                 skipped_curation_reason = noise_reason or "generator_empty"
                 reflection_text = ""
@@ -627,6 +646,7 @@ def generate_and_adapt(
                 "visual_verdict": (visual_result or {}).get("visual_verdict"),
                 "skipped_curation_reason": skipped_curation_reason,
                 "preview_available": preview_path is not None,
+                "use_playbook": use_playbook,
                 "retrieval_selected": retrieval_info.get("selected_count"),
                 "workdir": str(workdir),
                 "duration_s": round(time.time() - attempt_started, 1),
@@ -678,7 +698,7 @@ def generate_and_adapt(
 
     entries_total = len(parse_entries(playbook_text))
     non_parametric_rate = None
-    if adapt and curator is not None:
+    if effective_adapt and curator is not None:
         quality: Dict[str, Any] = {}
         try:
             quality = curator.quality_report(playbook_text)
@@ -723,6 +743,7 @@ def generate_and_adapt(
         "preview_url": f"/api/runs/{run_id}/preview_views.png" if preview_path else None,
         "spatial_audit": spatial_audit,
         "visual_review": visual_result,
+        "use_playbook": use_playbook,
         "playbook_retrieval": last_retrieval,
         "geometry": {
             "is_valid": shape_report.get("is_valid"),

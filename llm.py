@@ -6,15 +6,31 @@ llm.py
 This file contains the LLM class for the project.
 
 """
+import json
 import time
 import random
 from datetime import datetime
 import openai
 from logger import log_llm_call, log_problematic_request
 
+
+def _needs_length_fallback(content, finish_reason, use_json_mode):
+    if finish_reason != "length":
+        return False
+    text = (content or "").strip()
+    if not text:
+        return True
+    if use_json_mode:
+        try:
+            json.loads(text)
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
 def timed_llm_call(client, api_provider, model, prompt, role, call_id, max_tokens=4096, log_dir=None,
                    sleep_seconds=15, retries_on_timeout=1000, attempt=1, use_json_mode=False,
-                   temperature=0.0, extra_body=None):
+                   temperature=0.0, extra_body=None, fallback_on_length=True):
     """
     Make a timed LLM call with error handling and retry logic.
     
@@ -100,6 +116,65 @@ def timed_llm_call(client, api_provider, model, prompt, role, call_id, max_token
             if response_content is None:
                 raise Exception("API returned None content")
             
+            length_fallback_triggered = False
+            length_fallback_first_tokens = None
+            length_fallback_retry_tokens = None
+            total_completion_tokens = response.usage.completion_tokens
+            active_extra_body = extra_body
+
+            if fallback_on_length and _needs_length_fallback(response_content, finish_reason, use_json_mode):
+                length_fallback_first_tokens = response.usage.completion_tokens
+                retry_extra_body = dict(extra_body or {})
+                if retry_extra_body.get("reasoning_effort") in ("high", "medium"):
+                    retry_extra_body["reasoning_effort"] = "low"
+                elif api_provider == "deepseek":
+                    retry_extra_body["thinking"] = {"type": "disabled"}
+                    retry_extra_body.pop("reasoning_effort", None)
+                retry_prompt = (
+                    prompt
+                    + "\n\n[RETRY NOTICE: Your previous attempt exhausted the token limit during hidden reasoning "
+                    "before completing the JSON output. Stop lengthy algebraic equation solving immediately. "
+                    "Make clean geometric estimates for any unspecified dimensions and output a single complete, "
+                    "valid JSON object with executable CadQuery code.]"
+                )
+                retry_params = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": retry_prompt}],
+                    "temperature": temperature,
+                    max_tokens_key: max_tokens,
+                }
+                if use_json_mode:
+                    retry_params["response_format"] = {"type": "json_object"}
+                if retry_extra_body:
+                    retry_params["extra_body"] = retry_extra_body
+                print(
+                    f"[{role.upper()}] Call {call_id} hit length limit ({length_fallback_first_tokens} tokens, "
+                    f"empty={not bool(response_content.strip())}); retrying once with reduced reasoning "
+                    f"({retry_extra_body})..."
+                )
+                retry_start = time.time()
+                retry_response = active_client.chat.completions.create(**retry_params)
+                call_end = time.time()
+                response_time = call_end
+                total_time = response_time - start_time
+                if retry_response and retry_response.choices:
+                    retry_content = retry_response.choices[0].message.content
+                    retry_finish = getattr(retry_response.choices[0], "finish_reason", None)
+                    if retry_content is not None:
+                        response_content = retry_content
+                        finish_reason = retry_finish
+                        length_fallback_triggered = True
+                        length_fallback_retry_tokens = retry_response.usage.completion_tokens
+                        total_completion_tokens = (
+                            (length_fallback_first_tokens or 0) + (length_fallback_retry_tokens or 0)
+                        )
+                        active_extra_body = retry_extra_body
+                        print(
+                            f"[{role.upper()}] Call {call_id} length-fallback completed in "
+                            f"{call_end - retry_start:.2f}s (finish_reason={finish_reason}, "
+                            f"retry_tokens={length_fallback_retry_tokens})"
+                        )
+
             call_info = {
                 "role": role,
                 "call_id": call_id,
@@ -108,8 +183,12 @@ def timed_llm_call(client, api_provider, model, prompt, role, call_id, max_token
                 "response": response_content,
                 "finish_reason": finish_reason,
                 "empty_content": not bool(response_content.strip()),
+                "length_fallback_triggered": length_fallback_triggered,
+                "length_fallback_first_tokens": length_fallback_first_tokens,
+                "length_fallback_retry_tokens": length_fallback_retry_tokens,
+                "total_completion_tokens": total_completion_tokens,
                 "temperature": temperature,
-                "extra_body": extra_body,
+                "extra_body": active_extra_body,
                 "prompt_time": prompt_time - start_time,
                 "response_time": response_time - prompt_time,
                 "total_time": total_time,
@@ -117,7 +196,11 @@ def timed_llm_call(client, api_provider, model, prompt, role, call_id, max_token
                 "prompt_length": len(prompt),
                 "response_length": len(response_content),
                 "prompt_num_tokens": response.usage.prompt_tokens,
-                "response_num_tokens": response.usage.completion_tokens,
+                "response_num_tokens": (
+                    length_fallback_retry_tokens
+                    if length_fallback_triggered and length_fallback_retry_tokens is not None
+                    else response.usage.completion_tokens
+                ),
             }
             
             print(f"[{role.upper()}] Call {call_id} completed in {total_time:.2f}s")

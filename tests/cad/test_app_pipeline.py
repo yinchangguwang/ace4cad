@@ -304,3 +304,45 @@ def test_find_seed_prefers_committed_snapshot_over_results(cad_workdir, monkeypa
     assert pipeline.find_seed_playbook() == seed
     seed.unlink()
     assert pipeline.find_seed_playbook() == fallback
+
+
+def test_generate_and_adapt_with_playbook_disabled(cad_workdir, monkeypatch):
+    state_dir = cad_workdir / "state"
+    paths = pipeline.ensure_state(state_dir)
+    playbook_before = paths["playbook"].read_text(encoding="utf-8")
+    calls = {"playbooks": [], "reflections": [], "log": []}
+
+    class _FakeGenerator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def generate(self, **kwargs):
+            calls["playbooks"].append(kwargs.get("playbook"))
+            calls["reflections"].append(kwargs.get("reflection"))
+            program = "BAD" if len(calls["playbooks"]) == 1 else "GOOD"
+            payload = {"reasoning": "r", "plan": [], "bullet_ids": [], "final_answer": program}
+            return json.dumps(payload), [], {}
+
+    monkeypatch.setattr(pipeline.utils, "initialize_clients", lambda provider: (None, None, None))
+    monkeypatch.setattr(pipeline, "DataProcessor", _FakeProcessor)
+    monkeypatch.setattr(pipeline, "Generator", _FakeGenerator)
+    monkeypatch.setattr(pipeline, "CadReflector", _fake_reflector_cls(calls["log"]))
+    monkeypatch.setattr(pipeline, "CadCurator", _fake_curator_cls(calls["log"]))
+
+    record = pipeline.generate_and_adapt(
+        "make a plate",
+        adapt=True,
+        use_playbook=False,
+        state_dir=state_dir,
+        max_attempts=2,
+    )
+
+    assert calls["playbooks"] == ["(empty)", "(empty)"]
+    assert calls["reflections"][0] == "(empty)"
+    assert "Previous attempt failed" in (calls["reflections"][1] or "")
+    assert calls["log"] == []
+    assert paths["playbook"].read_text(encoding="utf-8") == playbook_before
+    assert record["use_playbook"] is False
+    assert record["playbook"] == {"enabled": False}
+    assert record["playbook_retrieval"]["disabled"] is True
+    assert record["playbook_retrieval"]["selected_count"] == 0

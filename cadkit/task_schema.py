@@ -154,10 +154,12 @@ class CadTask:
             "output_format": self.output_format,
         }
 
-    def to_sample(self) -> Dict[str, Any]:
+    def to_sample(self, *, blind_constraints: bool = False) -> Dict[str, Any]:
         """Map the task onto ACE's ``{context, question, target}`` contract.
 
-        * ``question`` - the instruction plus a human-readable constraint list.
+        * ``question`` - the instruction plus a human-readable constraint list
+          (unless ``blind_constraints=True``, which withholds all derived/GT
+          constraints so only natural-language specs reach the model).
         * ``context``  - structured JSON summary (also what the Curator sees).
         * ``target``   - JSON string with the grading payload (see
           :meth:`constraints_payload`).
@@ -173,6 +175,41 @@ class CadTask:
         private_metadata = {
             key: value for key, value in self.metadata.items() if key.startswith("_")
         }
+
+        if blind_constraints:
+            sanitized_meta = {
+                key: public_metadata[key]
+                for key in ("family", "source", "tags", "difficulty")
+                if key in public_metadata
+            }
+            question_parts = [
+                self.instruction.strip(),
+                f"Units: {self.units}",
+                "Coordinate system: standard right-handed Cartesian axes (mm).",
+                f"Output format: {self.output_format}",
+            ]
+            context = json.dumps(
+                {
+                    "task_id": self.task_id,
+                    "units": self.units,
+                    "output_format": self.output_format,
+                    "metadata": sanitized_meta,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                indent=2,
+            )
+            return {
+                "context": context,
+                "question": "\n".join(question_parts),
+                "target": json.dumps(self.constraints_payload(), ensure_ascii=False, sort_keys=True),
+                "others": {
+                    "task_id": self.task_id,
+                    "metadata": self.metadata,
+                    "public_metadata": sanitized_meta,
+                    "private_metadata": private_metadata,
+                },
+            }
 
         constraint_lines = [
             f"- {name}: {json.dumps(value, ensure_ascii=False, sort_keys=True)}"

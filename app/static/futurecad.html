@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ACE4CAD · FutureCAD 数据筛选器</title>
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/futurecad.css?v=1" />
+  <script type="importmap">
+    {"imports": {"three": "/static/vendor/three.module.js"}}
+  </script>
+</head>
+<body>
+  <div class="app fc-app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="36" height="36">
+            <defs>
+              <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#7dd3fc"/>
+                <stop offset="100%" stop-color="#a78bfa"/>
+              </linearGradient>
+            </defs>
+            <path d="M24 4 42 14v20L24 44 6 34V14Z" fill="none" stroke="url(#lg)" stroke-width="3" stroke-linejoin="round"/>
+            <path d="M24 4v20l18 10M24 24 6 34M24 24 6 14M24 24l18-10" fill="none" stroke="url(#lg)" stroke-width="1.6" opacity=".7"/>
+          </svg>
+        </div>
+        <div>
+          <h1>ACE4CAD · FutureCAD 数据筛选器</h1>
+          <p class="sub">按分片浏览 · 实时 3D CAD 渲染 · 跨页/跨分片多选并一键导出实验样本</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <a class="ghost" href="/experiments">实验案例</a>
+        <a class="ghost" href="/">← 返回生成界面</a>
+      </div>
+    </header>
+
+    <main class="fc-layout">
+      <!-- 左侧：分片选择、筛选与多选列表 -->
+      <aside class="fc-sidebar">
+        <section class="card fc-filter-card">
+          <div class="card-head">
+            <h2>分片与筛选</h2>
+            <span class="hint" id="shardStats">加载中…</span>
+          </div>
+          <div class="fc-filter-body">
+            <label class="fc-field">
+              <span>选择 Parquet 分片</span>
+              <select id="shardSelect"></select>
+            </label>
+            <input id="searchInput" type="search" placeholder="搜索模型 ID 或文字描述关键词…" />
+            <div class="fc-filter-grid">
+              <label class="fc-field">
+                <span>兼容性</span>
+                <select id="compatFilter">
+                  <option value="standard" selected>标准 CadQuery（推荐）</option>
+                  <option value="all">全部（含 cq.Query）</option>
+                  <option value="query_only">仅 cq.Query</option>
+                </select>
+              </label>
+              <label class="fc-field">
+                <span>建模操作</span>
+                <select id="opFilter">
+                  <option value="all" selected>全部操作</option>
+                  <option value="extrude">extrude</option>
+                  <option value="revolve">revolve</option>
+                  <option value="cut">cut</option>
+                  <option value="union">union</option>
+                  <option value="intersect">intersect</option>
+                  <option value="fillet">fillet</option>
+                  <option value="chamfer">chamfer</option>
+                  <option value="shell">shell</option>
+                  <option value="spline">spline</option>
+                </select>
+              </label>
+              <label class="fc-field">
+                <span>最大代码行数</span>
+                <select id="maxLinesFilter">
+                  <option value="0" selected>不限</option>
+                  <option value="40">≤ 40 行（简单）</option>
+                  <option value="80">≤ 80 行（中等）</option>
+                  <option value="150">≤ 150 行</option>
+                  <option value="250">≤ 250 行</option>
+                </select>
+              </label>
+              <label class="fc-field">
+                <span>排序</span>
+                <select id="sortSelect">
+                  <option value="id" selected>ID 升序</option>
+                  <option value="code_lines_asc">代码由短到长</option>
+                  <option value="code_lines_desc">代码由长到短</option>
+                  <option value="desc_len_desc">描述由长到短</option>
+                  <option value="random">固定随机打乱</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section class="card fc-list-card">
+          <div class="card-head">
+            <h2>模型列表</h2>
+            <span class="hint" id="matchCount">—</span>
+          </div>
+          <div class="fc-batch-bar">
+            <button class="ghost small" id="btnSelectPage">全选本页</button>
+            <button class="ghost small" id="btnDeselectPage">取消本页</button>
+            <button class="ghost small" id="btnRandomAdd" title="从本页未选模型中随机添加最多 10 个">随机 +10</button>
+          </div>
+          <div class="fc-item-list" id="itemList">
+            <div class="empty">正在加载分片…</div>
+          </div>
+          <div class="fc-pager">
+            <button class="ghost small" id="btnPrevPage">上一页</button>
+            <div class="fc-page-info">
+              <span>第</span>
+              <input id="pageJump" type="number" min="1" value="1" />
+              <span id="pageTotal">/ 1 页</span>
+            </div>
+            <button class="ghost small" id="btnNextPage">下一页</button>
+          </div>
+        </section>
+      </aside>
+
+      <!-- 右侧：已选导出篮、3D 预览、描述与代码 -->
+      <section class="fc-workspace">
+        <section class="card fc-export-card">
+          <div class="card-head">
+            <h2>已选样本：<span class="fc-accent" id="selectedCount">0</span> 个</h2>
+            <div class="fc-head-actions">
+              <button class="ghost small" id="btnToggleTray">查看/管理已选</button>
+              <button class="ghost small" id="btnClearSelected">清空已选</button>
+            </div>
+          </div>
+          <div class="fc-selected-tray" id="selectedTray" hidden></div>
+          <div class="fc-export-row">
+            <label class="fc-inline-field fc-name-field">
+              <span>数据集名称</span>
+              <input id="exportName" type="text" value="futurecad_custom" placeholder="如 futurecad_pick20" />
+            </label>
+            <label class="fc-inline-field">
+              <span>描述级别</span>
+              <select id="exportDescLevel">
+                <option value="detail" selected>详细描述 (detail)</option>
+                <option value="overall">整体描述 (overall)</option>
+              </select>
+            </label>
+            <label class="fc-inline-field">
+              <span>划分方式</span>
+              <select id="exportSplitMode">
+                <option value="eval_only" selected>仅测试集 (eval_only)</option>
+                <option value="train_val_test">60 / 20 / 20 划分</option>
+              </select>
+            </label>
+            <label class="fc-inline-field">
+              <span>面积容差</span>
+              <select id="exportAreaTol">
+                <option value="0.01" selected>1%（推荐，防卡死）</option>
+                <option value="0.001">0.1%</option>
+                <option value="0.00001">1e-5（严格）</option>
+              </select>
+            </label>
+            <label class="fc-checkbox" title="自动跳过依赖 BRepGround 模型的 cq.Query 样本">
+              <input type="checkbox" id="exportSkipQuery" checked />
+              <span>跳过 cq.Query</span>
+            </label>
+            <button class="primary fc-export-btn" id="btnExport">一键导出实验样本</button>
+          </div>
+          <div class="fc-export-status" id="exportProgress" hidden>
+            <div class="spinner" aria-hidden="true"></div>
+            <span id="exportProgressMsg">准备中…</span>
+          </div>
+          <div class="fc-export-result" id="exportResult" hidden></div>
+          <div class="fc-existing-exports" id="existingExports"></div>
+        </section>
+
+        <section class="card fc-viewer-card">
+          <div class="card-head">
+            <div class="fc-model-title">
+              <h2 id="currentModelTitle">3D CAD 预览</h2>
+              <span class="badge info" id="currentShardBadge" hidden></span>
+              <span class="badge" id="currentStatusBadge" hidden></span>
+            </div>
+            <div class="viewer-tools">
+              <button class="ghost small" id="btnToggleCurrent" disabled>+ 加入实验样本</button>
+              <button class="ghost small" id="btnFit" title="自适应视图">自适应</button>
+              <button class="ghost small" id="btnReset" title="重置视角">重置</button>
+              <button class="ghost small" id="btnWireframe" title="切换线框显示">线框</button>
+              <a class="ghost small" id="btnDownloadStep" href="#" target="_blank" hidden>下载 STEP</a>
+              <a class="ghost small" id="btnDownloadCode" href="#" download="model.py" hidden>下载 .py</a>
+            </div>
+          </div>
+          <div class="fc-banner" id="modelBanner" hidden></div>
+          <div class="fc-viewer-wrap">
+            <canvas id="cadCanvas"></canvas>
+            <div class="viewer-empty" id="viewerOverlay">
+              <p>从左侧点击任意模型以渲染 3D CAD 预览（支持 ↑ / ↓ 切换，Space 勾选）</p>
+            </div>
+          </div>
+          <div class="fc-geo-strip" id="geoStrip">
+            <span class="fc-geo-muted">尚未加载模型</span>
+          </div>
+        </section>
+
+        <section class="card fc-detail-card">
+          <div class="tabs" id="detailTabs">
+            <button class="tab active" data-tab="desc">文字描述</button>
+            <button class="tab" data-tab="transpiled">标准 CadQuery（导出代码）</button>
+            <button class="tab" data-tab="original">原始 FutureCAD 代码</button>
+          </div>
+          <div class="tab-body" data-panel="desc">
+            <div id="descPanel" class="fc-desc-panel">
+              <div class="checks-empty">选择模型后显示文字描述。</div>
+            </div>
+          </div>
+          <div class="tab-body" data-panel="transpiled" hidden>
+            <pre class="code fc-code"><code id="transpiledCode">—</code></pre>
+          </div>
+          <div class="tab-body" data-panel="original" hidden>
+            <pre class="code fc-code"><code id="originalCode">—</code></pre>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/static/futurecad.js?v=1"></script>
+</body>
+</html>

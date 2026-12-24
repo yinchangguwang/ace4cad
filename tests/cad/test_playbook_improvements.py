@@ -666,6 +666,213 @@ class TestPipelineClosedLoop(unittest.TestCase):
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
+    def test_use_playbook_false_disables_injection_and_curation(self):
+        from app import pipeline
+
+        workdir = _make_workdir()
+        try:
+            state_dir = workdir / "state"
+            paths = pipeline.ensure_state(state_dir)
+            pb_before = paths["playbook"].read_text(encoding="utf-8")
+            playbooks_seen = []
+            reflections_seen = []
+            reflect_calls = []
+            curate_calls = []
+
+            class _FakeProc:
+                def __init__(self, *args, **kwargs):
+                    self.workdir = workdir / "run"
+
+                def process_task_data(self, tasks):
+                    return [{"question": "make a plate", "context": "{}", "target": "t"}]
+
+                def answer_is_correct(self, program, target):
+                    return program == "GOOD"
+
+                def evidence_for(self, program, target):
+                    ok = program == "GOOD"
+                    return {
+                        "status": "success" if ok else "kernel_operation_failed",
+                        "failure_type": None if ok else "kernel_operation_failed",
+                        "report": {"shape": {}, "topology": {}},
+                        "constraints": {"passed": ok, "checks": [], "failed_checks": [] if ok else ["volume"]},
+                        "workdir": str(self.workdir),
+                        "step_path": None,
+                    }
+
+            class _FakeGen:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def generate(self, **kwargs):
+                    playbooks_seen.append(kwargs.get("playbook"))
+                    reflections_seen.append(kwargs.get("reflection"))
+                    program = "BAD" if len(playbooks_seen) == 1 else "GOOD"
+                    return json.dumps({"reasoning": "r", "final_answer": program}), [], {}
+
+            class _FakeRef:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def reflect(self, **kwargs):
+                    reflect_calls.append(1)
+                    return "{}", [], {}
+
+            class _FakeCur:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def curate(self, **kwargs):
+                    curate_calls.append(1)
+                    return kwargs["current_playbook"], 1, [], {}
+
+                def quality_report(self, pb):
+                    return {"entries_total": 1}
+
+            with (
+                mock.patch.object(pipeline.utils, "initialize_clients", return_value=(None, None, None)),
+                mock.patch.object(pipeline, "DataProcessor", _FakeProc),
+                mock.patch.object(pipeline, "Generator", _FakeGen),
+                mock.patch.object(pipeline, "CadReflector", _FakeRef),
+                mock.patch.object(pipeline, "CadCurator", _FakeCur),
+            ):
+                rec = pipeline.generate_and_adapt(
+                    "make a plate",
+                    adapt=True,
+                    use_playbook=False,
+                    state_dir=state_dir,
+                    max_attempts=2,
+                    render_views=False,
+                )
+
+            self.assertEqual(playbooks_seen, ["(empty)", "(empty)"])
+            self.assertEqual(reflections_seen[0], "(empty)")
+            self.assertIn("Previous attempt failed", reflections_seen[1])
+            self.assertEqual(reflect_calls, [])
+            self.assertEqual(curate_calls, [])
+            self.assertEqual(paths["playbook"].read_text(encoding="utf-8"), pb_before)
+            self.assertIs(rec["use_playbook"], False)
+            self.assertEqual(rec["playbook"], {"enabled": False})
+            self.assertIs(rec["playbook_retrieval"]["disabled"], True)
+            self.assertEqual(rec["playbook_retrieval"]["selected_count"], 0)
+            self.assertTrue(rec["attempts"][0]["use_playbook"] is False)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def test_use_playbook_true_without_adapt_still_injects_playbook(self):
+        from app import pipeline
+
+        workdir = _make_workdir()
+        try:
+            state_dir = workdir / "state"
+            playbooks_seen = []
+
+            class _FakeProc:
+                def __init__(self, *args, **kwargs):
+                    self.workdir = workdir / "run"
+
+                def process_task_data(self, tasks):
+                    return [{"question": "make a plate with holes", "context": "{}", "target": "t"}]
+
+                def answer_is_correct(self, program, target):
+                    return True
+
+                def evidence_for(self, program, target):
+                    return {
+                        "status": "success",
+                        "failure_type": None,
+                        "report": {"shape": {}, "topology": {}},
+                        "constraints": {"passed": True, "checks": [], "failed_checks": []},
+                        "workdir": str(self.workdir),
+                        "step_path": None,
+                    }
+
+            class _FakeGen:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def generate(self, **kwargs):
+                    playbooks_seen.append(kwargs.get("playbook"))
+                    return json.dumps({"reasoning": "r", "final_answer": "GOOD"}), [], {}
+
+            with (
+                mock.patch.object(pipeline.utils, "initialize_clients", return_value=(None, None, None)),
+                mock.patch.object(pipeline, "DataProcessor", _FakeProc),
+                mock.patch.object(pipeline, "Generator", _FakeGen),
+            ):
+                rec = pipeline.generate_and_adapt(
+                    "make a plate with holes",
+                    adapt=False,
+                    use_playbook=True,
+                    state_dir=state_dir,
+                    max_attempts=1,
+                    render_views=False,
+                )
+
+            self.assertEqual(len(playbooks_seen), 1)
+            self.assertNotEqual(playbooks_seen[0], "(empty)")
+            self.assertIn("[", playbooks_seen[0])
+            self.assertIs(rec["use_playbook"], True)
+            self.assertEqual(rec["playbook"], {"enabled": False})
+            self.assertGreater(rec["playbook_retrieval"]["selected_count"], 0)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def test_server_api_passes_use_playbook_and_history_flag(self):
+        import asyncio
+        from app import server
+
+        workdir = _make_workdir()
+        try:
+            state_dir = workdir / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            captured = {}
+
+            def _fake_generate(instruction, **kwargs):
+                captured["instruction"] = instruction
+                captured.update(kwargs)
+                return {"run_id": "r-off", "use_playbook": kwargs.get("use_playbook")}
+
+            class _FakeRequest:
+                def __init__(self, payload, app_state):
+                    self._payload = payload
+                    self.app = app_state
+
+                async def json(self):
+                    return self._payload
+
+            async def _run():
+                app_state = {"state_dir": state_dir}
+                with mock.patch.object(server.pipeline, "generate_and_adapt", side_effect=_fake_generate):
+                    req = _FakeRequest(
+                        {"instruction": "make a block", "use_playbook": False, "adapt": True, "attempts": 2},
+                        app_state,
+                    )
+                    resp = await server.api_generate(req)
+                    self.assertEqual(resp.status, 200)
+                    await asyncio.sleep(0.05)
+
+                history_items = [
+                    {"run_id": "legacy", "instruction": "a", "status": "success", "is_correct": True},
+                    {"run_id": "ablation", "instruction": "b", "status": "success", "is_correct": False, "use_playbook": False},
+                ]
+                with mock.patch.object(server.pipeline, "load_history", return_value=history_items):
+                    hist_resp = await server.api_history(_FakeRequest({}, app_state))
+                    return json.loads(hist_resp.body.decode("utf-8"))
+
+            hist_data = asyncio.run(_run())
+            self.assertEqual(captured["instruction"], "make a block")
+            self.assertIs(captured["use_playbook"], False)
+            self.assertIs(captured["adapt"], False)
+            by_id = {item["run_id"]: item for item in hist_data["items"]}
+            self.assertIs(by_id["legacy"]["use_playbook"], True)
+            self.assertIs(by_id["ablation"]["use_playbook"], False)
+
+            index_html = (REPO_ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+            self.assertIn('id="usePlaybook"', index_html)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

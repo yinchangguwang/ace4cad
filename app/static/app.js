@@ -26,6 +26,8 @@ const state = {
   jobId: null,
   polling: null,
   currentRecord: null,
+  savedAdaptChecked: true,
+  playbookSummary: null,
 };
 
 function escapeHtml(text) {
@@ -139,6 +141,12 @@ function renderBadges(record) {
   }
   if (record.generator_empty) {
     badges.push('<span class="badge warn">Generator 返回空内容</span>');
+  }
+  if (record.use_playbook === false) {
+    badges.push('<span class="badge warn">Playbook 关闭（消融基线）</span>');
+  } else {
+    const selected = record.playbook_retrieval && record.playbook_retrieval.selected_count;
+    badges.push(`<span class="badge info">Playbook 开启${selected !== undefined ? `（注入 ${selected} 条）` : ''}</span>`);
   }
   if (record.attempts && record.attempts.length > 1) {
     const label = record.is_correct ? 'ok' : 'warn';
@@ -271,6 +279,10 @@ function renderChecks(record) {
 
 function renderPlaybookUpdate(record) {
   const container = $('playbookUpdate');
+  if (record.use_playbook === false) {
+    container.innerHTML = '<div class="pb-summary">本次为 <b>无 Playbook 消融基线模式</b>：未向 Generator 注入任何 Playbook 经验，且未运行 Reflector / Curator。</div><div class="checks-empty">可用于与「启用 Playbook」模式下的同一零件描述直接对比。</div>';
+    return;
+  }
   const info = record.playbook || {};
   const ret = record.playbook_retrieval || {};
   let retHtml = '';
@@ -372,12 +384,14 @@ async function generate() {
 
   let payload;
   try {
+    const usePlaybook = $('usePlaybook') ? $('usePlaybook').checked : true;
     const response = await fetch('/api/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         instruction,
-        adapt: $('adapt').checked,
+        use_playbook: usePlaybook,
+        adapt: usePlaybook && $('adapt').checked,
         visual_review: Boolean($('visualReview') && $('visualReview').checked),
         profile: $('profile').value,
         attempts: parseInt($('attempts').value, 10) || 1,
@@ -433,10 +447,15 @@ function historyItemHtml(item) {
   const time = (item.created_at || '').replace('T', ' ').replace(/\+.*$/, '');
   const active = state.currentRecord && state.currentRecord.run_id === item.run_id ? ' active' : '';
   const full = String(item.instruction || '').replace(/\s+/g, ' ').trim();
+  const pbEnabled = item.use_playbook !== false;
+  const pbTag = pbEnabled
+    ? '<span class="h-tag pb-on" title="本次运行启用了 Playbook">PB 开</span>'
+    : '<span class="h-tag pb-off" title="本次运行关闭了 Playbook（消融基线）">PB 关</span>';
   return `<div class="history-item${active}" data-run="${escapeHtml(item.run_id)}" title="${escapeHtml(full)}">
     <div class="h-top">
       <span class="h-time">${escapeHtml(time)}</span>
       <span class="h-right">
+        ${pbTag}
         <span class="h-status ${ok ? 'ok' : 'bad'}">${ok ? '通过' : '未通过'}</span>
         <button class="history-delete" data-delete="${escapeHtml(item.run_id)}" title="删除这条记录" aria-label="删除">×</button>
       </span>
@@ -543,14 +562,66 @@ async function openRun(runId) {
 }
 
 /* ------------------------------------------------------------- playbook */
+function updatePlaybookBadge() {
+  const badge = $('playbookBadge');
+  if (!badge) return;
+  const usePlaybook = $('usePlaybook') ? $('usePlaybook').checked : true;
+  const summary = state.playbookSummary;
+  if (!usePlaybook) {
+    badge.classList.add('pill-off');
+    badge.textContent = 'Playbook 已关闭（消融基线）';
+    if (summary) {
+      const sections = Object.keys(summary.sections || {}).length;
+      badge.title = `当前已关闭 Playbook 注入与在线更新（经验库现有 ${summary.entries_total ?? 0} 条 · ${sections} 节）`;
+    } else {
+      badge.title = '当前已关闭 Playbook 注入与在线更新';
+    }
+    return;
+  }
+  badge.classList.remove('pill-off');
+  if (summary) {
+    const sections = Object.keys(summary.sections || {}).length;
+    badge.innerHTML = `Playbook <b>${summary.entries_total ?? 0}</b> 条经验 · ${sections} 节`;
+    badge.title = '当前 Playbook 条目数';
+  }
+}
+
+function syncPlaybookToggleUI() {
+  const pbInput = $('usePlaybook');
+  const adaptInput = $('adapt');
+  const adaptSwitch = $('adaptSwitch');
+  if (!pbInput || !adaptInput) return;
+
+  if (pbInput.checked) {
+    if (adaptInput.disabled) {
+      adaptInput.disabled = false;
+      adaptInput.checked = state.savedAdaptChecked;
+    }
+    if (adaptSwitch) adaptSwitch.classList.remove('disabled');
+  } else {
+    if (!adaptInput.disabled) {
+      state.savedAdaptChecked = adaptInput.checked;
+    }
+    adaptInput.checked = false;
+    adaptInput.disabled = true;
+    if (adaptSwitch) adaptSwitch.classList.add('disabled');
+  }
+  updatePlaybookBadge();
+}
+
 async function loadPlaybookBadge() {
   try {
     const response = await fetch('/api/playbook');
     const summary = await response.json();
-    const sections = Object.keys(summary.sections || {}).length;
-    $('playbookBadge').innerHTML = `Playbook <b>${summary.entries_total ?? 0}</b> 条经验 · ${sections} 节`;
+    state.playbookSummary = summary;
+    updatePlaybookBadge();
   } catch (err) {
-    $('playbookBadge').textContent = 'Playbook 不可用';
+    state.playbookSummary = null;
+    if ($('usePlaybook') && !$('usePlaybook').checked) {
+      updatePlaybookBadge();
+    } else {
+      $('playbookBadge').textContent = 'Playbook 不可用';
+    }
   }
 }
 
@@ -574,11 +645,15 @@ function init() {
   $('resultBadges').hidden = true;
 
   renderExamples();
+  syncPlaybookToggleUI();
   loadPlaybookBadge();
   loadHistory();
 
   $('generate').addEventListener('click', generate);
   $('refreshPlaybook').addEventListener('click', loadPlaybookBadge);
+  if ($('usePlaybook')) {
+    $('usePlaybook').addEventListener('change', syncPlaybookToggleUI);
+  }
   $('historyBtn').addEventListener('click', openHistoryModal);
   $('historyClose').addEventListener('click', closeHistoryModal);
   $('historyRefresh').addEventListener('click', loadHistory);

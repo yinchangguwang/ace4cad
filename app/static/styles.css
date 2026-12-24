@@ -100,6 +100,11 @@ body { overflow: hidden; }
 }
 
 .pill b { color: var(--text); font-weight: 600; }
+.pill.pill-off {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.1);
+}
 
 /* ---------------- layout ---------------- */
 .layout {
@@ -223,6 +228,8 @@ textarea#instruction:focus {
 }
 .switch input:checked + .slider { background: linear-gradient(90deg, rgba(125, 211, 252, 0.75), rgba(167, 139, 250, 0.75)); }
 .switch input:checked + .slider::after { transform: translateX(15px); background: #ffffff; }
+.switch.disabled { opacity: 0.45; cursor: not-allowed; }
+.switch.disabled .slider { cursor: not-allowed; }
 .switch-label { font-size: 12.5px; color: var(--muted); }
 
 .select { display: inline-flex; align-items: center; gap: 8px; }
@@ -360,6 +367,24 @@ button.ghost.active { color: #071018; background: linear-gradient(95deg, #7dd3fc
 .history-item .h-status { font-size: 10.5px; font-weight: 700; }
 .history-item .h-status.ok { color: var(--green); }
 .history-item .h-status.bad { color: var(--red); }
+.history-item .h-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.history-item .h-tag.pb-on {
+  color: #bae6fd;
+  border-color: rgba(125, 211, 252, 0.3);
+  background: rgba(125, 211, 252, 0.08);
+}
+.history-item .h-tag.pb-off {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.1);
+}
 
 /* ---------------- viewer ---------------- */
 .viewer-card { flex: 0 0 auto; display: flex; flex-direction: column; min-height: 340px; }

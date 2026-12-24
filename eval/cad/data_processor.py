@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import statistics
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from cadkit.evidence import build_reflection_brief
 from cadkit.executor import execute_program, make_run_dir
+from cadkit.geometry_metrics import compare_step_files
 from cadkit.task_schema import CadTask, parse_target
 
 __all__ = ["DataProcessor", "load_data"]
@@ -67,6 +69,9 @@ class DataProcessor:
         verify_roundtrip: bool = True,
         feedback_mode: str = "evidence",
         grading_mode: str = "constraints",
+        blind_constraints: bool = False,
+        iou_threshold: float = 0.50,
+        cd_norm_threshold: float = 0.08,
     ):
         """
         Args:
@@ -76,14 +81,20 @@ class DataProcessor:
             verify_roundtrip: check STEP export/re-import consistency per run.
             feedback_mode: ``evidence`` sends the geometry brief to the Reflector
                 (B4); ``text`` sends the official ACE sentence instead (B3).
-            grading_mode: ``constraints`` grades geometry (default);
-                ``execution`` only requires the program to run (ablation A4).
+            grading_mode: ``constraints`` grades geometry constraints (default);
+                ``execution`` only requires the program to run (ablation A4);
+                ``geometry_3d`` compares predicted STEP vs GT STEP via 3D IoU & CD.
+            blind_constraints: when True, withhold derived/GT constraints from the
+                prompt (pure Text-to-CAD evaluation).
+            iou_threshold: minimum 3D IoU to pass under ``geometry_3d`` grading.
+            cd_norm_threshold: maximum normalized Chamfer Distance to pass under
+                ``geometry_3d`` grading.
         """
         if feedback_mode not in ("evidence", "text"):
             raise ValueError(f"feedback_mode must be 'evidence' or 'text', got {feedback_mode!r}")
-        if grading_mode not in ("constraints", "execution"):
+        if grading_mode not in ("constraints", "execution", "geometry_3d"):
             raise ValueError(
-                f"grading_mode must be 'constraints' or 'execution', got {grading_mode!r}"
+                f"grading_mode must be 'constraints', 'execution', or 'geometry_3d', got {grading_mode!r}"
             )
         self.task_name = task_name
         self.run_root = Path(run_root)
@@ -91,10 +102,14 @@ class DataProcessor:
         self.verify_roundtrip = verify_roundtrip
         self.feedback_mode = feedback_mode
         self.grading_mode = grading_mode
+        self.blind_constraints = bool(blind_constraints)
+        self.iou_threshold = float(iou_threshold)
+        self.cd_norm_threshold = float(cd_norm_threshold)
 
         self._lock = threading.Lock()
         self._results: Dict[str, Dict[str, Any]] = {}
         self._errors: Dict[str, str] = {}
+        self._reference_programs: Dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # 1. data preparation
@@ -104,7 +119,10 @@ class DataProcessor:
         samples: List[Dict[str, Any]] = []
         for raw in raw_data:
             task = raw if isinstance(raw, CadTask) else CadTask.from_dict(raw)
-            sample = task.to_sample()
+            ref_prog = task.metadata.get("_reference_program")
+            if isinstance(ref_prog, str) and ref_prog.strip():
+                self._reference_programs[task.task_id] = ref_prog
+            sample = task.to_sample(blind_constraints=self.blind_constraints)
             sample["others"] = {
                 "task_id": task.task_id,
                 "difficulty": task.metadata.get("difficulty"),
@@ -139,6 +157,130 @@ class DataProcessor:
             output_format=payload.get("output_format", "step"),
         )
 
+    def _ensure_gt_step(self, task_id: str) -> Optional[Path]:
+        gt_dir = self.run_root / "_gt_cache" / task_id
+        gt_step = gt_dir / "model.step"
+        if gt_step.is_file():
+            return gt_step
+        ref_prog = self._reference_programs.get(task_id)
+        if not ref_prog:
+            return None
+        gt_dir.mkdir(parents=True, exist_ok=True)
+        gt_task = CadTask(task_id=task_id, instruction="gt", constraints={})
+        gt_res = execute_program(
+            ref_prog,
+            task=gt_task,
+            workdir=gt_dir,
+            timeout_s=self.timeout_s,
+            verify_roundtrip=False,
+        )
+        if gt_res.get("status") == "success" and gt_step.is_file():
+            return gt_step
+        return None
+
+    def _grade_geometry_3d(self, result: Dict[str, Any], task_id: str) -> None:
+        if result.get("status") != "success":
+            return
+        workdir = Path(result["workdir"])
+        pred_step = workdir / "model.step"
+        gt_step = self._ensure_gt_step(task_id)
+        if not pred_step.is_file() or gt_step is None:
+            checks = [
+                {
+                    "name": "geometry_3d_available",
+                    "passed": False,
+                    "expected": True,
+                    "actual": False,
+                }
+            ]
+            result["constraints"] = {
+                "passed": False,
+                "checks": checks,
+                "failed_checks": ["geometry_3d_available"],
+            }
+            result["failure_type"] = "geometry_3d_unavailable"
+            return
+
+        report = result.get("report") or {}
+        shape_valid = bool((report.get("shape") or {}).get("is_valid"))
+        try:
+            metrics = compare_step_files(pred_step, gt_step)
+        except Exception as exc:  # noqa: BLE001
+            checks = [
+                {
+                    "name": "geometry_3d_error",
+                    "passed": False,
+                    "expected": "ok",
+                    "actual": f"{type(exc).__name__}: {exc}",
+                }
+            ]
+            result["constraints"] = {
+                "passed": False,
+                "checks": checks,
+                "failed_checks": ["geometry_3d_error"],
+            }
+            result["failure_type"] = "geometry_3d_error"
+            return
+
+        checks = [
+            {
+                "name": "shape_valid",
+                "passed": shape_valid,
+                "expected": True,
+                "actual": shape_valid,
+            },
+            {
+                "name": "iou_3d",
+                "passed": metrics["iou_3d"] >= self.iou_threshold,
+                "expected": f">= {self.iou_threshold:.2f}",
+                "actual": round(metrics["iou_3d"], 4),
+            },
+            {
+                "name": "chamfer_norm",
+                "passed": metrics["cd_norm"] <= self.cd_norm_threshold,
+                "expected": f"<= {self.cd_norm_threshold:.3f}",
+                "actual": round(metrics["cd_norm"], 4),
+            },
+            {
+                "name": "chamfer_mm",
+                "passed": True,
+                "expected": "info",
+                "actual": round(metrics["cd_mm"], 3),
+            },
+            {
+                "name": "volume_ratio",
+                "passed": True,
+                "expected": "info",
+                "actual": round(metrics["volume_ratio"], 4),
+            },
+        ]
+        failed_checks = [c["name"] for c in checks if not c["passed"]]
+        passed = len(failed_checks) == 0
+        result["constraints"] = {
+            "passed": passed,
+            "checks": checks,
+            "failed_checks": failed_checks,
+        }
+        result["failure_type"] = None if passed else "geometry_3d_mismatch"
+        result["geometry_3d"] = metrics
+
+        # Persist updated constraints and 3D metrics so /experiments renders them.
+        report_path = workdir / "geometry_report.json"
+        if report_path.is_file():
+            try:
+                saved = json.loads(report_path.read_text(encoding="utf-8"))
+                saved["constraints"] = result["constraints"]
+                saved["geometry_3d"] = metrics
+                report_path.write_text(
+                    json.dumps(saved, ensure_ascii=False, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
+            except (OSError, ValueError):
+                pass
+        if isinstance(result.get("report"), dict):
+            result["report"]["constraints"] = result["constraints"]
+            result["report"]["geometry_3d"] = metrics
+
     def _execute(self, program: str, target: Any) -> Dict[str, Any]:
         """Run (or fetch) the execution result for one program/target pair."""
         key = self._cache_key(program, str(target))
@@ -148,14 +290,28 @@ class DataProcessor:
                 return cached
 
             task = self._task_from_target(target)
+            exec_task = (
+                CadTask(
+                    task_id=task.task_id,
+                    instruction=task.instruction,
+                    units=task.units,
+                    constraints={},
+                    tolerances=task.tolerances,
+                    output_format=task.output_format,
+                )
+                if self.grading_mode == "geometry_3d"
+                else task
+            )
             run_dir = self.run_root / task.task_id / key[:12]
             result = execute_program(
                 program,
-                task=task,
+                task=exec_task,
                 workdir=run_dir,
                 timeout_s=self.timeout_s,
                 verify_roundtrip=self.verify_roundtrip,
             )
+            if self.grading_mode == "geometry_3d":
+                self._grade_geometry_3d(result, task.task_id)
             self._results[key] = result
             return result
 
@@ -251,16 +407,27 @@ class DataProcessor:
         by_status: Dict[str, int] = {}
         by_failure: Dict[str, int] = {}
         passed = 0
+        ious: List[float] = []
+        cds: List[float] = []
+        valid_count = 0
         for result in results:
             status = result["status"]
             by_status[status] = by_status.get(status, 0) + 1
+            if status == "success":
+                valid_count += 1
             failure = result.get("failure_type")
             if failure:
                 by_failure[failure] = by_failure.get(failure, 0) + 1
             if status == "success" and result["constraints"]["passed"] is True:
                 passed += 1
+            g3d = result.get("geometry_3d")
+            if isinstance(g3d, dict):
+                if isinstance(g3d.get("iou_3d"), (int, float)):
+                    ious.append(float(g3d["iou_3d"]))
+                if isinstance(g3d.get("cd_norm"), (int, float)):
+                    cds.append(float(g3d["cd_norm"]))
 
-        return {
+        payload: Dict[str, Any] = {
             "task_name": self.task_name,
             "executions": len(results),
             "graded_correct": passed,
@@ -268,14 +435,24 @@ class DataProcessor:
             "by_failure_type": by_failure,
             "errors": dict(self._errors),
         }
+        if results:
+            payload["valid_rate"] = round(valid_count / len(results), 4)
+        if ious:
+            payload["mean_iou_3d"] = round(sum(ious) / len(ious), 4)
+            payload["median_iou_3d"] = round(float(statistics.median(ious)), 4)
+        if cds:
+            payload["mean_cd_norm"] = round(sum(cds) / len(cds), 4)
+            payload["median_cd_norm"] = round(float(statistics.median(cds)), 4)
+        return payload
 
     def write_summary(self, path: Any) -> Path:
         """Write the aggregate statistics plus one record per execution."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
-            records = [
-                {
+            records = []
+            for result in self._results.values():
+                rec: Dict[str, Any] = {
                     "status": result["status"],
                     "failure_type": result["failure_type"],
                     "constraints_passed": result["constraints"]["passed"],
@@ -286,8 +463,9 @@ class DataProcessor:
                         Path(result["program_path"]).read_bytes()
                     ).hexdigest(),
                 }
-                for result in self._results.values()
-            ]
+                if isinstance(result.get("geometry_3d"), dict):
+                    rec["geometry_3d"] = result["geometry_3d"]
+                records.append(rec)
         payload = {"stats": self.stats(), "executions": records}
         target.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"

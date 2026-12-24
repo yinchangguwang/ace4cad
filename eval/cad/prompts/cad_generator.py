@@ -27,6 +27,7 @@ CAD_GENERATOR_PROMPT = """You are a CAD modelling assistant. You write short, ex
 - Write one CadQuery program that builds the part from scratch.
 - Select faces and edges by geometric predicates (">Z", "|Z", "%CYLINDER", ">X"), never by numeric index or by topological ordering.
 - Keep the program short and direct: no classes, no helper functions unless the geometry truly needs one.
+- Do not spend excessive reasoning trying to algebraically back-solve underspecified coordinates; make reasonable geometric estimates and emit valid executable CadQuery code.
 - If a constraint cannot be met, still return the best program and explain the deviation in "reasoning".
 
 **Hard rules - a violation rejects the program before it runs:**
